@@ -13,7 +13,7 @@ from shared.infrastructure.storage.repository import NotFoundError
 from shared.pipeline.actionhandler import ActionData, DataDto
 from shared.utils.asyncresult import AsyncResult, coroutine_result
 from shared.utils.parse import NonEmptyStr
-from shared.utils.result import apply
+from shared.utils.result import apply, sequence_accumulating
 from shared.validation import format_value_errors, ValueError as ValueErr, ValueMissing, ValueInvalid, with_prefix
 from shared.utils.result import traverse_accumulating_with_index
 from customactionhandler import ActionHandlerFactoryInput, RegistrableCustomActionHandler, named_action_handler
@@ -315,12 +315,8 @@ class SaveDataHandler(RegistrableCustomActionHandler[SaveDataConfig, SaveDataInp
             results_res = await asyncio.gather(*tasks)
 
             # --- Step 4: Collect all errors (best-effort aggregation) ---
-            initial_res = Result[None, tuple[IdWithError, ...]].Ok(None)
-            final_result_res = functools.reduce(
-                lambda acc, res: apply(lambda _, __: None, lambda err: err, acc, res),
-                results_res,
-                initial_res
-            ).map_error(lambda err: Error(f"Failed to save data to storage '{config.storage_name}': {err}"))
+            final_result_res = sequence_accumulating(results_res)\
+                .map_error(lambda err: Error(f"Failed to save data to storage '{config.storage_name}': {err}"))
             await AsyncResult.from_result(final_result_res)
 
             # --- Step 5: Return original input_list (not deduplicated) ---
