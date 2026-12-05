@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import dataclass
 import functools
 from collections.abc import Callable, Coroutine
 from typing import Any
@@ -33,10 +34,13 @@ type StorageClient = Callable[[str], Coroutine[Any, Any, Result[Any | None, Any]
 # This is the only dependency FetchDataHandler needs from the storage layer.
 type GetClientFunc = Callable[[NonEmptyStr], Result[StorageClient | None, Any]]
 
-type FetchDataInput = list[DataDto]
+@dataclass(frozen=True)
+class FetchDataInput:
+    id_value: NonEmptyStr
+    data: DataDto
 
 
-class FetchDataHandler(CustomActionHandler[FetchDataConfig, FetchDataInput]):
+class FetchDataHandler(CustomActionHandler[FetchDataConfig, list[FetchDataInput]]):
     """
     Handler that enriches each DataDto with data fetched from an external
     storage by a string ID.
@@ -76,18 +80,18 @@ class FetchDataHandler(CustomActionHandler[FetchDataConfig, FetchDataInput]):
 
     def validate_input(
         self, config: FetchDataConfig, dto_list: list[DataDto]
-    ) -> Result[FetchDataInput, Any]:
+    ) -> Result[list[FetchDataInput], Any]:
         """
         Fail-Fast validation: every DataDto must contain the id_field_name key,
         and its value must be a non empty string (since StorageClient accepts str).
         Per-item errors are located with the element index via with_prefix.
         """
-        def validate_id_field(dto: DataDto, id_field_name: NonEmptyStr) -> Result[NonEmptyStr, ValueErr]:
+        def validate_id_value(dto: DataDto, id_field_name: NonEmptyStr) -> Result[NonEmptyStr, ValueErr]:
             return parse_dict_field(dto, id_field_name, NonEmptyStr.parse)
 
         def prefixed_validator(idx: int, dto: DataDto):
-            return validate_id_field(dto, config.id_field_name)\
-                .map(lambda _: dto)\
+            return validate_id_value(dto, config.id_field_name)\
+                .map(lambda id_val: FetchDataInput(id_val, dto))\
                 .map_error(lambda err: tuple([err]))\
                 .map_error(functools.partial(with_prefix, f"input_data[{idx}]"))
 
@@ -95,7 +99,7 @@ class FetchDataHandler(CustomActionHandler[FetchDataConfig, FetchDataInput]):
             .map_error(format_value_errors)
 
     async def handle(
-        self, config: FetchDataConfig, input_list: FetchDataInput
+        self, config: FetchDataConfig, input_list: list[FetchDataInput]
     ) -> CompletedResult:
         @coroutine_result[Error]()
         async def enrich_with_data_workflow():
@@ -103,11 +107,11 @@ class FetchDataHandler(CustomActionHandler[FetchDataConfig, FetchDataInput]):
             client = await AsyncResult.from_result(self._get_client(config.storage_name))\
                 .map_error(lambda err: Error(f"'Get storage client error: {err}"))
             # --- Step 2: Deduplicate IDs, preserving first-occurrence order ---
-            unique_ids: tuple[str] = tuple(
-                dict.fromkeys(dto[config.id_field_name] for dto in input_list)
+            unique_ids: tuple[NonEmptyStr, ...] = tuple(
+                dict.fromkeys(item.id_value for item in input_list)
             )
             # --- Step 3: Parallel fetch with context-aware error handling ---
-            async def fetch_item(storage_client: StorageClient, id_value: str):
+            async def fetch_item(storage_client: StorageClient, id_value: NonEmptyStr):
                 opt_item_res = await storage_client(id_value)
                 opt_item_with_id_res = opt_item_res.map(lambda opt_item: (id_value, opt_item) if opt_item is not None else None)
                 return opt_item_with_id_res
@@ -122,8 +126,9 @@ class FetchDataHandler(CustomActionHandler[FetchDataConfig, FetchDataInput]):
                     await AsyncResult.from_result(Result.Error(err))
             # --- Step 5: Enrich each DataDto immutably ---
             enriched_list: list[DataDto] = []
-            for dto in input_list:
-                id_value = dto[config.id_field_name]
+            for item in input_list:
+                id_value = item.id_value
+                dto = item.data
                 use_fetched_value = id_value in fetched_items
                 if use_fetched_value:
                     output_value = fetched_items[id_value]
