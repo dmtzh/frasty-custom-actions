@@ -1,11 +1,11 @@
 import pytest
 from unittest.mock import MagicMock
 
+from actions.filternewdata.config import FilterNewDataConfig, CompareTo
 from actions.filternewdata.handler import (
     FilterNewDataHandler,
-    FilterNewDataConfig,
-    CompareTo,
     ProjectedDataDto,
+    _create_strategies,
 )
 from actions.filternewdata.previousdatastore import PreviousDataStore
 from actions.filternewdata.projection import create_projection_resolver
@@ -113,7 +113,7 @@ class TestFilterNewDataHandlerValidateInput:
         assert projected_input[1].projection == {"value": "u2"}
 
     def test_invalid_input_projection_error(self, handler: FilterNewDataHandler, projection_config: FilterNewDataConfig):
-        """Missing projection field returns ValueInvalid with index."""
+        """Missing projection field returns a formatted error with the item index."""
         dto_list: list[DataDto] = [
             {"id": "1"},  # Missing 'user' field
         ]
@@ -121,10 +121,10 @@ class TestFilterNewDataHandlerValidateInput:
         
         assert result.is_error()
         error = result.error
-        assert error is not None
+        assert "input_data[0].projection" in error
 
     def test_multiple_projection_errors_accumulated(self, handler: FilterNewDataHandler, projection_config: FilterNewDataConfig):
-        """Multiple projection errors are accumulated with indices."""
+        """Multiple projection errors are accumulated with their indices."""
         dto_list: list[DataDto] = [
             {"id": "1"},  # Missing 'user' field
             {"id": "2"},  # Missing 'user' field
@@ -133,7 +133,8 @@ class TestFilterNewDataHandlerValidateInput:
         
         assert result.is_error()
         error = result.error
-        assert error is not None
+        assert "input_data[0].projection" in error
+        assert "input_data[1].projection" in error
 
     def test_empty_input_returns_ok(self, handler: FilterNewDataHandler, identity_config: FilterNewDataConfig):
         """Empty input list returns Ok with empty list."""
@@ -153,4 +154,24 @@ class TestFilterNewDataHandlerValidateInput:
         
         assert result.is_error()
         error = result.error
-        assert error is not None
+        assert "input_data[1].projection" in error
+
+
+class TestFilterNewDataStrategyDispatch:
+    """Pure dispatch tests for _create_strategies / get_strategy (no storage invoked)."""
+
+    @pytest.fixture
+    def get_strategy(self, mock_previous_data_store: MagicMock):
+        return _create_strategies(mock_previous_data_store)
+
+    def test_get_strategy_returns_distinct_callable_per_member(self, get_strategy):
+        """Each CompareTo member maps to a distinct strategy function."""
+        strategies = [get_strategy(member) for member in CompareTo]
+        assert len(set(id(s) for s in strategies)) == len(CompareTo)
+
+    def test_get_strategy_is_deterministic(self, get_strategy):
+        """Repeated lookups of the same member return the same callable."""
+        assert get_strategy(CompareTo.ALL) is get_strategy(CompareTo.ALL)
+        assert get_strategy(CompareTo.LAST) is get_strategy(CompareTo.LAST)
+        assert get_strategy(CompareTo.ALL_READONLY) is get_strategy(CompareTo.ALL_READONLY)
+        assert get_strategy(CompareTo.LAST_READONLY) is get_strategy(CompareTo.LAST_READONLY)

@@ -8,7 +8,6 @@ from shared.infrastructure.storage.repositoryitemaction import ItemActionInAsync
 from shared.pipeline.actionhandler import DataDto
 
 type ItemType = dict[str, list[DataDto]]
-type DtoItemType = dict[str, list[DataDto]]
 
 def _id[T](item: T) -> T: return item
 
@@ -18,11 +17,11 @@ R = TypeVar("R")
 class PreviousDataStore:
     def __init__(self, root_folder: str):
         folder_path = os.path.join(root_folder, "FilterNewDataStorage")
-        file_repo_with_ver = FileWithVersionLimited[str, ItemType, DtoItemType](
+        file_repo_with_ver = FileWithVersionLimited[str, ItemType, ItemType](
             "PreviousData",
             _id,
             _id,
-            JsonSerializer[DtoItemType](),
+            JsonSerializer[ItemType](),
             "json",
             folder_path,
             5
@@ -35,7 +34,7 @@ class PreviousDataStore:
             return self._item_action(func)(set_name, *args, **kwargs)
         return wrapper
     
-    async def get(self, set_name: str):
+    async def get(self, set_name: str) -> ItemType | None:
         opt_item_with_ver = await self._file_repo_with_ver.get(set_name)
         match opt_item_with_ver:
             case _, item:

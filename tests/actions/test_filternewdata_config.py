@@ -1,8 +1,24 @@
 import pytest
 
-from actions.filternewdata.handler import FilterNewDataConfig, CompareTo
+from actions.filternewdata.config import FilterNewDataConfig, CompareTo
 from actions.filternewdata.projection import ProjectionResolver
 from shared.validation import ValueMissing, ValueInvalid
+
+
+class TestCompareToParse:
+    """Pure unit tests for CompareTo.parse (no mocks needed)."""
+
+    def test_parse_none_returns_none(self):
+        """None input is rejected by the non-str guard."""
+        assert CompareTo.parse(None) is None
+
+    def test_parse_non_string_returns_none(self):
+        """Non-string input is rejected by the non-str guard."""
+        assert CompareTo.parse(42) is None
+
+    def test_parse_strips_whitespace_case_insensitive(self):
+        """Parsing is case-insensitive and whitespace-tolerant."""
+        assert CompareTo.parse(" last ") == CompareTo.LAST
 
 
 class TestFilterNewDataConfigFromDictValid:
