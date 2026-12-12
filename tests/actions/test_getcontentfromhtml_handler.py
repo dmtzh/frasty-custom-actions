@@ -165,7 +165,8 @@ class TestGetContentFromHtmlHandle:
 
         assert validated.is_ok()
         assert len(validated.ok) == 1
-        assert validated.ok[0] == dto_list[0]
+        assert validated.ok[0].data == dto_list[0]
+        assert validated.ok[0].content == "<h1>A</h1>"
 
     async def test_regex_with_capture_group_extracts_group(self, handler):
         """H12: a regex with one capture group extracts the group (parsel .re() findall semantics)."""
