@@ -17,36 +17,42 @@ from shared.validation import format_value_errors, ValueError as ValueErr, Value
 
 from customactionhandler import CustomActionHandler
 
+
+@dataclass(frozen=True)
 class GetContentFromHtmlConfigSelector:
+    selector: "CssSelector | RegexSelector | XPathSelector"
+    output_name: NonEmptyStr | None
+    # DefaultValue values are shared by reference across output dtos when substituted
+    # (documented in shared/utils/parse.py) — never cloned.
+    default_value: DefaultValue | None
+
+    @dataclass(frozen=True)
     class CssSelector:
-        def __init__(self, css: NonEmptyStr):
-            self._css = css
-        def process_content(self, content) -> list[str]:
-            return Selector(text=content).css(self._css).getall()
+        css: NonEmptyStr
 
+        def process_content(self, content: str) -> list[str]:
+            return Selector(text=content).css(self.css).getall()
+
+    @dataclass(frozen=True)
     class RegexSelector:
-        def __init__(self, regex: NonEmptyStr):
-            self._regex = regex
-        def process_content(self, content) -> list[str]:
-            return Selector(text=content).re(self._regex)
+        regex: NonEmptyStr
 
+        def process_content(self, content: str) -> list[str]:
+            return Selector(text=content).re(self.regex)
+
+    @dataclass(frozen=True)
     class XPathSelector:
-        def __init__(self, xpath: NonEmptyStr):
-            self._xpath = xpath
-        def process_content(self, content) -> list[str]:
-            return Selector(text=content).xpath(self._xpath).getall()
+        xpath: NonEmptyStr
 
-    def __init__(self, selector: CssSelector | RegexSelector | XPathSelector, output_name: NonEmptyStr | None, default_value: DefaultValue | None):
-        self._selector = selector
-        self._output_name = output_name
-        self._default_value = default_value
+        def process_content(self, content: str) -> list[str]:
+            return Selector(text=content).xpath(self.xpath).getall()
 
     def process_matches(self, content: str, input: DataDto) -> list[DataDto]:
-        matches = self._selector.process_content(content)
-        output_name = self._output_name or "content"
+        matches = self.selector.process_content(content)
+        output_name = self.output_name or "content"
         match matches:
             case []:
-                return [input | {output_name: self._default_value.value}] if self._default_value is not None else []
+                return [input | {output_name: self.default_value.value}] if self.default_value is not None else []
             case _:
                 return [input | {output_name: match} for match in matches]
 
@@ -168,7 +174,7 @@ class GetContentFromHtmlHandler(CustomActionHandler[GetContentFromHtmlConfig, li
                     case content:
                         head, tail = selectors[0], selectors[1:]
                         processed_with_head_items = head.process_matches(content, item.data)
-                        items = [GetContentFromHtmlInput(ContentStr.parse(item.get("content")) or AbsentOrNone(), item) for item in processed_with_head_items]
+                        items = [GetContentFromHtmlInput(ContentStr(item["content"]), item) for item in processed_with_head_items]
                         return functools.reduce(lambda acc, item: acc + process_item(item, tail), items, [])
             else:
                 return [item.data]
@@ -176,14 +182,16 @@ class GetContentFromHtmlHandler(CustomActionHandler[GetContentFromHtmlConfig, li
             # return_empty_result is consumed here because the
             # ReturnEmptyResultDecorator (spec H-2) is not yet implemented.
             return CompletedWith.Data(result_data) if result_data or config.return_empty_result else CompletedWith.NoData()
-        def err_to_completed_result(err: tuple[ValueErr, ...]) -> CompletedResult:
-            return CompletedWith.Error(str(err))
-        
-        def prefixed_process_item(idx: int, item: GetContentFromHtmlInput):
-            process_item_wrapper = ex_to_error_result(Error.from_exception)(process_item)
-            return process_item_wrapper(item, config.selectors)\
-                .map_error(lambda err: (ValueInvalid("content", err),))\
-                .map_error(functools.partial(with_prefix, f"input_data[{idx}]"))
+        def err_to_completed_result(errs: tuple[Error, ...]) -> CompletedResult:
+            return CompletedWith.Error(str(errs))
+        # Per-item errors are located with the element index (normalizetext pattern).
+        # The error channel stays plain Error (DES-2): processing exceptions are not
+        # validation errors, so they are not wrapped in ValueInvalid — the index is
+        # baked into the Error message instead. The wrapper is built once (not per item).
+        process_item_safe = ex_to_error_result(Error.from_exception)(process_item)
+        def prefixed_process_item(idx: int, item: GetContentFromHtmlInput) -> Result[list[DataDto], Error]:
+            return process_item_safe(item, config.selectors)\
+                .map_error(lambda err: Error(f"input_data[{idx}]: {err.message}"))
         processed_items_res = traverse_accumulating_with_index(input_list, prefixed_process_item)
         res = processed_items_res.map(lambda items: list(itertools.chain.from_iterable(items)))
         return res.map(ok_to_completed_result).default_with(err_to_completed_result)

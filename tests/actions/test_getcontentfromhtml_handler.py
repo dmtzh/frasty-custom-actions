@@ -177,6 +177,21 @@ class TestGetContentFromHtmlHandle:
         assert isinstance(result, CompletedWith.Data)
         assert result.data == [{"content": "A", "id": 1}, {"content": "B", "id": 1}]
 
+    async def test_multi_group_regex_flattens_groups_and_chains(self, handler):
+        """H15: parsel .re() FLATTENS multiple capture groups into a flat list of strings
+        (stdlib re.findall would return [('A', 'B')]), so no tuple content ever arises
+        between chained selectors. The second selector receives each flat string; lxml
+        wraps the bare text 'A'/'B' in a <p> element, so css('p') matches the wrapped
+        fragment (parsel 1.10.0 / lxml 6.0.2 behavior — pinned here)."""
+        result = await validate_and_handle(
+            handler,
+            {"selectors": [{"regex": r"<h1>(.*?)</h1><h2>(.*?)</h2>", "output_name": "content"}, {"css": "p"}]},
+            [{"content": "<h1>A</h1><h2>B</h2><p>x</p>", "id": 1}],
+        )
+
+        assert isinstance(result, CompletedWith.Data)
+        assert result.data == [{"content": "<p>A</p>", "id": 1}, {"content": "<p>B</p>", "id": 1}]
+
     async def test_invalid_css_query_yields_error(self, handler):
         """H13: an invalid css query yields CompletedWith.Error (parsel SelectorSyntaxError)."""
         result = await validate_and_handle(handler, {"selectors": [{"css": "css(("}]}, [{"content": "<h1>A</h1>", "id": 1}])
@@ -184,9 +199,27 @@ class TestGetContentFromHtmlHandle:
         assert isinstance(result, CompletedWith.Error)
 
     async def test_error_message_has_error_dataclass_string_shape(self, handler):
-        """H14: error results carry the str() of the frozen Error dataclass: \"Error(message='...')\"."""
+        """H14: processing exceptions stay plain Error (DES-2 channel) and are located with the
+        element index baked into the message: str() of the 1-tuple of frozen Error dataclasses,
+        \"(Error(message='input_data[0]: ...'),)\". The inner parsel message text is
+        library-version-dependent, so assertions are structural."""
         result = await validate_and_handle(handler, {"selectors": [{"css": "css(("}]}, [{"content": "<h1>A</h1>", "id": 1}])
 
         assert isinstance(result, CompletedWith.Error)
-        assert result.message.startswith("Error(message=")
-        assert result.message.endswith(")")
+        assert result.message.startswith("(Error(message=")
+        assert "input_data[0]:" in result.message
+        assert result.message.endswith("),)")
+
+    async def test_chained_selector_with_empty_extraction_drops_dto(self, handler):
+        """An empty-string extraction in a chained selector is processed as an empty document
+        by the next selector -> no match -> no default -> dto dropped (NoData).
+        Regression pin for the falsy-`or` bug (review finding F2): the intermediate re-wrap
+        used `ContentStr.parse(...) or AbsentOrNone()`, which collapsed "" into AbsentOrNone
+        and skipped the remaining selectors; fixed in the follow-up squash."""
+        result = await validate_and_handle(
+            handler,
+            {"selectors": [{"regex": r"<h1>(.*?)</h1>", "output_name": "content"}, {"css": "p"}]},
+            [{"content": "<h1></h1><p>x</p>", "id": 1}],
+        )
+
+        assert isinstance(result, CompletedWith.NoData)
