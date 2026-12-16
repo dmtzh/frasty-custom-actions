@@ -12,7 +12,7 @@ from shared.pipeline.actionhandler import DataDto
 from shared.utils.exceptiondecorators import ex_to_error_result
 from shared.utils.parse import parse_bool_str, parse_dict_field
 from shared.utils.result import apply, sequence_accumulating, to_ok_list, traverse_accumulating_with_index
-from shared.validation import ValueError as ValueErr, format_value_errors
+from shared.validation import ValueError as ValueErr, ValueInvalid, format_value_errors, with_prefix
 
 from customactionhandler import CustomActionHandler
 
@@ -29,7 +29,20 @@ class ContentToJsonConfig:
         def validate_operations() -> Result[tuple[GetFromJsonOperationConfig, ...] | None, tuple[ValueErr, ...]]:
             if "operations" not in data:
                 return Result.Ok(None)
-            return GetFromJsonConfig.from_dict(data).map(lambda config: config.operations)
+            def validate_raw_operation(idx: int, raw_operation: Any) -> Result[GetFromJsonOperationConfig, tuple[ValueErr, ...]]:
+                match raw_operation:
+                    case dict():
+                        return GetFromJsonOperationConfig.from_dict(raw_operation) \
+                            .map_error(functools.partial(with_prefix, f"operations[{idx}]"))
+                    case _:
+                        return Result.Error((ValueInvalid(f"operations[{idx}]", raw_operation),))
+            raw_operations_res = parse_dict_field(
+                data, "operations",
+                lambda ops: ops if isinstance(ops, list) and ops else None,
+            ).map_error(lambda err: (err,))
+            return raw_operations_res.bind(
+                lambda raw_ops: traverse_accumulating_with_index(raw_ops, validate_raw_operation).map(tuple)
+            )
         def validate_return_empty_result() -> Result[bool, ValueErr]:
             if "return_empty_result" not in data:
                 return Result.Ok(False)
@@ -62,19 +75,36 @@ class ContentToJsonHandler(CustomActionHandler[ContentToJsonConfig, ContentToJso
             .map_error(format_value_errors)
     
     async def handle(self, config: ContentToJsonConfig, input_list: ContentToJsonInput) -> CompletedResult:
+        """Parse each dto's 'content' string into JSON, then optionally apply getfromjson operations.
+
+        Pinned as-is quirks (covered by characterization tests — do not change without a
+        product decision; see refactor plan Risks R1/R2):
+        - P3: partial failure silently discards items whose content fails json.loads when
+          at least one item succeeds; getfromjson then runs on the partial list.
+        - P4: the all-fail error message is the codebase-convention str(Error) dataclass
+          repr, comma-joined, without input_data[{idx}] localization.
+        Both diverge from the atomic traverse_accumulating convention (DES-2/ACC-1);
+        known TODO: revisit if the product owner endorses atomic failure.
+
+        DES-2 do-not-apply (TYP-1): a dedicated ContentToJsonInput(content, data) record is
+        intentionally not introduced — validate_input already validates 'content', and
+        pairing payload with validated value adds ceremony without benefit; introducing it
+        would force an error-channel reshaping that breaks the pinned characterization
+        tests (DEC-1: document the choice).
+        """
         @ex_to_error_result(Error.from_exception)
-        def content_to_json(dict_with_content: DataDto):
-            json_content = json.loads(dict_with_content["content"])
-            dict_without_content = {k:v for k, v in dict_with_content.items() if k != "content"}
+        def content_to_json(dto: DataDto) -> DataDto:
+            json_content = json.loads(dto["content"])
+            dict_without_content = {k: v for k, v in dto.items() if k != "content"}
             return dict_without_content | {"content": json_content}
-        
-        results = [content_to_json(input) for input in input_list]
+
+        results = [content_to_json(dto) for dto in input_list]
+        # Preserve as-is semantics (P3/P4): successes only; all-fail -> joined str(Error) messages.
         success_results = to_ok_list(*results)
         match success_results:
             case []:
                 errs = sequence_accumulating(results).swap().default_value(tuple[Error, ...]())
-                err_msgs = map(str, errs)
-                return CompletedWith.Error(", ".join(err_msgs))
+                return CompletedWith.Error(", ".join(str(err) for err in errs))
             case _:
                 match config.operations:
                     case None:
