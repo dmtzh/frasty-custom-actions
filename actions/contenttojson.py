@@ -11,7 +11,7 @@ from shared.customtypes import Error
 from shared.pipeline.actionhandler import DataDto
 from shared.utils.exceptiondecorators import ex_to_error_result
 from shared.utils.parse import parse_bool_str, parse_dict_field
-from shared.utils.result import apply, sequence_accumulating, to_ok_list, traverse_accumulating_with_index
+from shared.utils.result import apply, traverse_accumulating_with_index
 from shared.validation import ValueError as ValueErr, ValueInvalid, format_value_errors, with_prefix
 
 from customactionhandler import CustomActionHandler
@@ -52,9 +52,15 @@ class ContentToJsonConfig:
         config_res = apply(ContentToJsonConfig, lambda errs: errs, operations_res, return_empty_result_res)
         return config_res
 
-type ContentToJsonInput = list[DataDto]
+@dataclass(frozen=True)
+class ContentToJsonInput:
+    # Plain str, not NonEmptyStr: validation intentionally accepts the empty string
+    # (P2 quirk, pinned by characterization tests); "" fails later as a JSON parse
+    # processing error instead (TYP-1: refinement would add ceremony without benefit).
+    content: str
+    data: DataDto
 
-class ContentToJsonHandler(CustomActionHandler[ContentToJsonConfig, ContentToJsonInput]):
+class ContentToJsonHandler(CustomActionHandler[ContentToJsonConfig, list[ContentToJsonInput]]):
     @property
     def action_name(self) -> ActionName:
         return ActionName("contenttojson")
@@ -62,53 +68,54 @@ class ContentToJsonHandler(CustomActionHandler[ContentToJsonConfig, ContentToJso
     def validate_config(self, raw_config: dict[str, Any]) -> Result[ContentToJsonConfig, Any]:
         return ContentToJsonConfig.from_dict(raw_config).map_error(format_value_errors)
     
-    def validate_input(self, _: ContentToJsonConfig, dto_list: list[DataDto]) -> Result[ContentToJsonInput, Any]:
+    def validate_input(self, _: ContentToJsonConfig, dto_list: list[DataDto]) -> Result[list[ContentToJsonInput], Any]:
         if not dto_list:
             return Result.Error("input data is missing")
 
-        def validate_item(idx: int, dto: DataDto) -> Result[DataDto, ValueErr]:
+        def validate_item(idx: int, dto: DataDto) -> Result[ContentToJsonInput, ValueErr]:
             return parse_dict_field(dto, "content", lambda v: v if isinstance(v, str) else None) \
-                .map(lambda _: dto) \
+                .map(lambda content: ContentToJsonInput(content, dto)) \
                 .map_error(lambda err: err.with_prefix(f"input_data[{idx}]"))
 
         return traverse_accumulating_with_index(dto_list, validate_item) \
             .map_error(format_value_errors)
     
-    async def handle(self, config: ContentToJsonConfig, input_list: ContentToJsonInput) -> CompletedResult:
-        """Parse each dto's 'content' string into JSON, then optionally apply getfromjson operations.
+    async def handle(self, config: ContentToJsonConfig, input_list: list[ContentToJsonInput]) -> CompletedResult:
+        """Parse each item's 'content' string into JSON, then optionally apply getfromjson operations.
 
-        Pinned as-is quirks (covered by characterization tests — do not change without a
-        product decision; see refactor plan Risks R1/R2):
-        - P3: partial failure silently discards items whose content fails json.loads when
-          at least one item succeeds; getfromjson then runs on the partial list.
-        - P4: the all-fail error message is the codebase-convention str(Error) dataclass
-          repr, comma-joined, without input_data[{idx}] localization.
-        Both diverge from the atomic traverse_accumulating convention (DES-2/ACC-1);
-        known TODO: revisit if the product owner endorses atomic failure.
+        Atomic (DES-2/ACC-1, normalizetext pattern): any item whose content fails json.loads
+        fails the whole handle with accumulated input_data[{idx}]-localized plain Error
+        messages (joined as str of the Error tuple, the codebase convention); failed items
+        are never silently discarded. The former partial-failure silent-discard quirk (P3)
+        was resolved by product decision in favor of atomic failure.
 
-        DES-2 do-not-apply (TYP-1): a dedicated ContentToJsonInput(content, data) record is
-        intentionally not introduced — validate_input already validates 'content', and
-        pairing payload with validated value adds ceremony without benefit; introducing it
-        would force an error-channel reshaping that breaks the pinned characterization
-        tests (DEC-1: document the choice).
+        DES-2 record: validate_input wraps each validated item into ContentToJsonInput(content,
+        data) so the declared input type matches what handle consumes; handle reads .content /
+        .data instead of re-reading raw dicts (PAT-2). The content field is plain str, not
+        NonEmptyStr: the empty string passes validation (P2 quirk, pinned) and fails later
+        here as a JSON parse processing error (TYP-1). Processing errors stay plain Error —
+        never laundered through ValueInvalid/ValueErr — with the element index baked into the
+        message; the safe wrapper is built once outside the per-item callback.
         """
-        @ex_to_error_result(Error.from_exception)
-        def content_to_json(dto: DataDto) -> DataDto:
-            json_content = json.loads(dto["content"])
-            dict_without_content = {k: v for k, v in dto.items() if k != "content"}
+        def content_to_json(input: ContentToJsonInput) -> DataDto:
+            json_content = json.loads(input.content)
+            dict_without_content = {k: v for k, v in input.data.items() if k != "content"}
             return dict_without_content | {"content": json_content}
 
-        results = [content_to_json(dto) for dto in input_list]
-        # Preserve as-is semantics (P3/P4): successes only; all-fail -> joined str(Error) messages.
-        success_results = to_ok_list(*results)
-        match success_results:
-            case []:
-                errs = sequence_accumulating(results).swap().default_value(tuple[Error, ...]())
-                return CompletedWith.Error(", ".join(str(err) for err in errs))
-            case _:
-                match config.operations:
-                    case None:
-                        return CompletedWith.Data(success_results)
-                    case _:
-                        get_from_json_config = GetFromJsonConfig(config.operations, config.return_empty_result)
-                        return await GetFromJsonHandler().handle(get_from_json_config, success_results)
+        # Wrapper built once (DES-2): json.loads exceptions become plain Error, not validation errors.
+        content_to_json_safe = ex_to_error_result(Error.from_exception)(content_to_json)
+
+        # Per-item errors are located with the element index (normalizetext pattern).
+        def prefixed_content_to_json(idx: int, input: ContentToJsonInput) -> Result[DataDto, Error]:
+            return content_to_json_safe(input) \
+                .map_error(lambda err: Error(f"input_data[{idx}].content: {err.message}"))
+
+        processed_res = traverse_accumulating_with_index(input_list, prefixed_content_to_json)
+        match processed_res.is_ok(), config.operations:
+            case False, _:
+                return CompletedWith.Error(str(processed_res.error))
+            case True, None:
+                return CompletedWith.Data(processed_res.ok)
+            case True, _:
+                get_from_json_config = GetFromJsonConfig(config.operations, config.return_empty_result)
+                return await GetFromJsonHandler().handle(get_from_json_config, processed_res.ok)
