@@ -9,6 +9,7 @@ from shared.action import ActionName
 from shared.completedresult import CompletedResult, CompletedWith
 from shared.customtypes import Error
 from shared.pipeline.actionhandler import DataDto
+from shared.utils.asyncresult import AsyncResult, coroutine_result
 from shared.utils.exceptiondecorators import ex_to_error_result
 from shared.utils.parse import parse_bool_str, parse_dict_field
 from shared.utils.result import apply, traverse_accumulating_with_index
@@ -39,7 +40,7 @@ class ContentToJsonConfig:
             raw_operations_res = parse_dict_field(
                 data, "operations",
                 lambda ops: ops if isinstance(ops, list) and ops else None,
-            ).map_error(lambda err: (err,))
+            ).map_error(lambda err: tuple([err]))
             return raw_operations_res.bind(
                 lambda raw_ops: traverse_accumulating_with_index(raw_ops, validate_raw_operation).map(tuple)
             )
@@ -110,12 +111,18 @@ class ContentToJsonHandler(CustomActionHandler[ContentToJsonConfig, list[Content
             return content_to_json_safe(input) \
                 .map_error(lambda err: Error(f"input_data[{idx}].content: {err.message}"))
 
-        processed_res = traverse_accumulating_with_index(input_list, prefixed_content_to_json)
-        match processed_res.is_ok(), config.operations:
-            case False, _:
-                return CompletedWith.Error(str(processed_res.error))
-            case True, None:
-                return CompletedWith.Data(processed_res.ok)
-            case True, _:
-                get_from_json_config = GetFromJsonConfig(config.operations, config.return_empty_result)
-                return await GetFromJsonHandler().handle(get_from_json_config, processed_res.ok)
+        @coroutine_result[tuple[Error, ...]]()
+        async def content_to_json_workflow():
+            input_list_with_json_content = await AsyncResult.from_result(traverse_accumulating_with_index(input_list, prefixed_content_to_json))
+            match config.operations:
+                case None:
+                    return CompletedWith.Data(input_list_with_json_content)
+                case ops:
+                    get_from_json_config = GetFromJsonConfig(ops, config.return_empty_result)
+                    return await GetFromJsonHandler().handle(get_from_json_config, input_list_with_json_content)
+
+        def err_to_completed_result(errs: tuple[Error, ...]) -> CompletedResult:
+            return CompletedWith.Error(str(errs))
+
+        content_to_json_res = await content_to_json_workflow()
+        return content_to_json_res.default_with(err_to_completed_result)
