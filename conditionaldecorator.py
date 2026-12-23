@@ -1,9 +1,12 @@
+from collections.abc import Generator
 from dataclasses import dataclass
 from typing import Any, override
 
+from expression import Result, effect
 
-from shared.completedresult import CompletedWith
+from shared.completedresult import CompletedResult, CompletedWith
 from shared.pipeline.actionhandler import ActionData, DataDto
+from shared.utils.asyncresult import coroutine_result
 from shared.utils.parse import NonEmptyStr
 
 from customactionhandler import ActionHandlerFactoryInput, RegistrableCustomActionHandler
@@ -11,9 +14,9 @@ from customactionhandler import ActionHandlerFactoryInput, RegistrableCustomActi
 # Module-level constant for passthrough semantics.
 # Hardcoded — not configurable. The decorator checks this key in every DataDto.
 # Semantics:
-#   - bool(dto.get(PROCESS_IF_KEY, True)) == True  -> item is processed
-#   - bool(dto.get(PROCESS_IF_KEY, True)) == False -> item is passthrough
-#   - key is absent                                 -> treated as True (processed)
+#   - bool(dto.get(PROCESS_IF_KEY, False)) == True  -> item is processed
+#   - bool(dto.get(PROCESS_IF_KEY, False)) == False -> item is passthrough
+#   - key is absent                                 -> treated as False (passthrough)
 PROCESS_IF_KEY: str = "process_if"
 
 # ======================================================================
@@ -21,17 +24,43 @@ PROCESS_IF_KEY: str = "process_if"
 # ======================================================================
 
 @dataclass(frozen=True)
-class Chunk[D: list[dict]]:
+class Chunk[D]:
     """
     A chunk of processable items with the passthrough items
     that follow it in the original input order.
+
+    ``D`` is the chunk's data type: raw ``list[DataDto]`` items when produced
+    by ``split_into_chunks``; the inner handler's validated type ``D`` when
+    produced at the validation boundary.
 
     Invariants:
       - data is non-empty (len(data) >= 1)
       - passthrough_after may be empty (for the last chunk)
     """
     data: D
-    passthrough_after: D
+    passthrough_after: list[DataDto]
+
+
+@dataclass(frozen=True)
+class ConditionalDecoratorInput[D]:
+    """
+    Validated decorator input record (DES-2): binds what ``handle`` consumes.
+
+    Built by ``validate_input_wrapper``: the inner input validator runs on the
+    whole list first (index-localized errors over all dtos, including
+    passthrough items), then per chunk, converting each chunk from
+    ``list[DataDto]`` to the inner ``D``.
+
+    Exactly one of the two shapes is populated:
+      - key None: ``whole_input`` is the validated whole-list input;
+        ``leading_passthrough`` and ``chunks`` are empty.
+      - key set: ``whole_input`` is None; ``leading_passthrough`` holds the
+        leading passthrough items and ``chunks`` holds the validated chunks
+        (each chunk's validated inner ``D`` plus its ``passthrough_after``).
+    """
+    whole_input: D | None
+    leading_passthrough: list[DataDto]
+    chunks: list[Chunk[D]]
 
 
 def split_into_chunks[D: list[dict]](
@@ -92,11 +121,11 @@ def split_into_chunks[D: list[dict]](
     return leading_passthrough, chunks
 
 
-def merge_chunks[D: list[dict]](
-    leading_passthrough: D,
+def merge_chunks[D](
+    leading_passthrough: list[DataDto],
     processed_chunks: list[D],
     chunks: list[Chunk[D]]
-) -> D:
+) -> list:
     """
     Merge processed chunks with passthrough items, restoring the
     original order.
@@ -107,10 +136,10 @@ def merge_chunks[D: list[dict]](
           * Extend result with processed items.
           * Extend result with chunk.passthrough_after.
     """
-    result: D = [] # type: ignore
+    result: list = []
     result.extend(leading_passthrough)
     for chunk, processed in zip(chunks, processed_chunks):
-        result.extend(processed)
+        result.extend(processed) # type: ignore
         result.extend(chunk.passthrough_after)
     return result
 
@@ -119,41 +148,53 @@ class ConditionalDecoratorConfig[TCfg]:
     inner_config: TCfg
     process_if_key: NonEmptyStr | None
 
-class ConditionalDecorator[TCfg, D](RegistrableCustomActionHandler[ConditionalDecoratorConfig[TCfg], D]):
+class ConditionalDecorator[TCfg, D](RegistrableCustomActionHandler[ConditionalDecoratorConfig[TCfg], ConditionalDecoratorInput[D]]):
     """
     Decorator that adds conditional semantics to any RegistrableCustomActionHandler.
 
+    The decorator declares ``ConditionalDecoratorInput[D]`` as its own input type,
+    independent of the inner handler's data type ``D`` (mirroring how
+    ``ConditionalDecoratorConfig`` wraps ``inner_config``). The record binds what
+    ``handle`` consumes: the validated whole-list input (key None) or the leading
+    passthrough items plus the validated chunks (each chunk's inner ``D`` plus its
+    ``passthrough_after`` items).
+
+    Validation happens at the validation boundary (``validate_input_wrapper``):
+    the inner input validator runs on the whole list first (index-localized errors
+    over all dtos, including passthrough items), then per chunk, converting each
+    chunk from ``list[DataDto]`` to ``D``. ``handle`` consumes the validated values
+    and makes no validator calls.
+
     For each DataDto in the input list, the decorator checks the value of
-    the hardcoded key PASSTHROUGH_KEY ("process_if"):
-      - If bool(dto.get(PASSTHROUGH_KEY, True)) is True:
+    the hardcoded key PROCESS_IF_KEY ("process_if"):
+      - If bool(dto.get(PROCESS_IF_KEY, False)) is True:
           the item is passed to the inner handler for processing.
       - If bool(...) is False:
           the item is passed through unchanged.
       - If the key is absent:
-          treated as True (item is processed).
+          treated as False (item is passthrough) — the code default.
 
     The input is split into chunks of processable items separated by
-    passthrough items. Each chunk is processed independently by the
-    inner handler. Results are merged back with passthrough items
-    inserted between chunks.
+    passthrough items. Each chunk is validated by the inner input validator
+    (list[DataDto] -> D) at the validation boundary and processed independently
+    by the inner handler. Results are merged back with passthrough items inserted
+    between chunks.
 
     Key behaviors:
-      - No explicit validation is added; all validation is delegated
-        to the inner handler via create_handler.
+      - The inner input validator runs per chunk at the validation boundary, so
+        the inner D type is independent of the decorator's list[DataDto] input.
       - The inner handler may change the number of items in a chunk
         (no length check is performed).
       - If the inner handler returns NoData for a chunk, it is treated
         as an empty list (passthrough items are preserved).
       - If the inner handler returns Error for a chunk, processing
         stops immediately (fail-fast); remaining chunks are not processed.
-      - The PASSTHROUGH_KEY is NOT removed from DataDto; it is preserved
+      - The PROCESS_IF_KEY is NOT removed from DataDto; it is preserved
         in the output for downstream steps.
       - Double decoration is allowed; each layer performs its own
         split/merge independently.
 
     Limitations:
-      - Works only with handlers where D = list[dict]. This is not
-        statically enforced; runtime behavior is undefined for other types.
       - Wrapping batch-optimized handlers (FetchDataHandler, SaveDataHandler)
         loses deduplication between chunks, potentially causing redundant
         storage operations.
@@ -163,7 +204,7 @@ class ConditionalDecorator[TCfg, D](RegistrableCustomActionHandler[ConditionalDe
         self._inner = inner
 
     @override
-    def to_action_handler_factory_input(self) -> ActionHandlerFactoryInput[ConditionalDecoratorConfig[TCfg], D]:
+    def to_action_handler_factory_input(self) -> ActionHandlerFactoryInput[ConditionalDecoratorConfig[TCfg], ConditionalDecoratorInput[D]]:
         def validate_config_wrapper(raw_config: dict[str, Any]):
             def get_process_if_key():
                 if PROCESS_IF_KEY in raw_config:
@@ -174,39 +215,64 @@ class ConditionalDecorator[TCfg, D](RegistrableCustomActionHandler[ConditionalDe
             config_res = inner_config_res.map(lambda inner_config: ConditionalDecoratorConfig(inner_config, process_if_key))
             return config_res
 
-        def validate_input_wrapper(config: ConditionalDecoratorConfig[TCfg], dto_list: list[DataDto]):
-            return inner_factory_input.input_validator(config.inner_config, dto_list)
+        def validate_input_wrapper(config: ConditionalDecoratorConfig[TCfg], dto_list: list[DataDto]) -> Result[ConditionalDecoratorInput[D], Any]:
+            @effect.result[list[Chunk[D]], Any]()
+            def validate_chunks(raw_chunks: list[Chunk[list[DataDto]]]) -> Generator[Any, Any, list[Chunk[D]]]:
+                validated_chunks: list[Chunk[D]] = []
+                for raw_chunk in raw_chunks:
+                    chunk_input = yield from inner_factory_input.input_validator(config.inner_config, raw_chunk.data)
+                    validated_chunks.append(Chunk(chunk_input, raw_chunk.passthrough_after))
+                return validated_chunks
+            
+            whole_input_res = inner_factory_input.input_validator(config.inner_config, dto_list)
+            if config.process_if_key is None:
+                return whole_input_res.map(lambda inner_input: ConditionalDecoratorInput(inner_input, [], []))
 
-        async def handle_wrapper(data: ActionData[ConditionalDecoratorConfig[TCfg], D]):
-            inner_action_data = ActionData(data.run_id, data.step_id, data.config.inner_config, data.input, data.metadata)
-            inner_input = inner_action_data.input
-            if data.config.process_if_key is None:
-                return await inner_factory_input.handler(inner_action_data)
-            # Works only with handlers where D = list[dict]. This is not
-            # statically enforced; runtime behavior is undefined for other types.
-            if not isinstance(inner_input, list) or not all(isinstance(item, dict) for item in inner_input):
-                return await inner_factory_input.handler(inner_action_data)
-            leading_passthrough, chunks = split_into_chunks(data.config.process_if_key, inner_input)
+            leading_passthrough, raw_chunks = split_into_chunks(config.process_if_key, dto_list)
+            return whole_input_res\
+                .bind(lambda _: validate_chunks(raw_chunks))\
+                .map(lambda validated_chunks: ConditionalDecoratorInput(None, leading_passthrough, validated_chunks))
+
+        async def handle_wrapper(data: ActionData[ConditionalDecoratorConfig[TCfg], ConditionalDecoratorInput[D]]):
+            record = data.input
+            inner_config = data.config.inner_config
+            if record.whole_input is not None:
+                whole_input = record.whole_input
+
+                @coroutine_result[Any]()
+                async def whole_input_workflow():
+                    inner_action_data = ActionData[TCfg, D](
+                        run_id=data.run_id,
+                        step_id=data.step_id,
+                        config=inner_config,
+                        input=whole_input,
+                        metadata=data.metadata
+                    )
+                    return await inner_factory_input.handler(inner_action_data)
+
+                def err_to_completed_result(err: Any) -> CompletedResult:
+                    return CompletedWith.Error(str(err))
+
+                whole_input_res = await whole_input_workflow()
+                return whole_input_res.default_with(err_to_completed_result)
 
             # Edge case: no chunks (all passthrough or empty input)
-            if not chunks:
-                if leading_passthrough:
-                    return CompletedWith.Data(leading_passthrough)
+            if not record.chunks:
+                if record.leading_passthrough:
+                    return CompletedWith.Data(record.leading_passthrough)
                 return CompletedWith.NoData()
 
-            processed_chunks: list[list[dict]] = []
-    
-            for chunk in chunks:
+            processed_chunks: list = []
+
+            for chunk in record.chunks:
                 chunk_action_data = ActionData[TCfg, D](
                     run_id=data.run_id,
                     step_id=data.step_id,
-                    config=inner_action_data.config,
+                    config=inner_config,
                     input=chunk.data,
                     metadata=data.metadata
                 )
-    
                 chunk_result = await inner_factory_input.handler(chunk_action_data)
-    
                 match chunk_result:
                     case CompletedWith.Data(processed_list):
                         processed_chunks.append(processed_list)
@@ -217,7 +283,7 @@ class ConditionalDecorator[TCfg, D](RegistrableCustomActionHandler[ConditionalDe
                         # Fail-fast: stop processing remaining chunks
                         return CompletedWith.Error(message)
 
-            merged = merge_chunks(leading_passthrough, processed_chunks, chunks)
+            merged = merge_chunks(record.leading_passthrough, processed_chunks, record.chunks)
             if merged:
                 return CompletedWith.Data(merged)
             return CompletedWith.NoData()

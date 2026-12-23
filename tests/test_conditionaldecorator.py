@@ -22,6 +22,7 @@ from conditionaldecorator import (
     Chunk,
     ConditionalDecorator,
     ConditionalDecoratorConfig,
+    ConditionalDecoratorInput,
     merge_chunks,
     split_into_chunks,
 )
@@ -168,8 +169,13 @@ class _FailingListHandler(CustomActionHandler[_FakeConfig, list[DataDto]]):
         return CompletedWith.Data(list(input))
 
 
-class _ConditionalFailListHandler(CustomActionHandler[_FakeConfig, list[DataDto]]):
-    """Pass-through validator that fails when a dto carries the ``fail`` marker."""
+class _ConditionalChunkFailListHandler(CustomActionHandler[_FakeConfig, list[DataDto]]):
+    """Pass-through validator that fails only on a single-item chunk carrying ``fail``.
+
+    The whole-list validation passes (the marker is one of three items); the
+    per-chunk validation fails on the one-item chunk — pinning the per-chunk
+    error surface at the validation boundary.
+    """
 
     def __init__(self) -> None:
         self.handle_calls: list[tuple[_FakeConfig, list[DataDto]]] = []
@@ -177,7 +183,7 @@ class _ConditionalFailListHandler(CustomActionHandler[_FakeConfig, list[DataDto]
 
     @property
     def action_name(self) -> ActionName:
-        return ActionName("conditionalfaillist")
+        return ActionName("conditionalchunkfaillist")
 
     def validate_config(self, raw_config: dict[str, Any]) -> Result[_FakeConfig, Any]:
         prefix = raw_config.get("prefix")
@@ -189,7 +195,7 @@ class _ConditionalFailListHandler(CustomActionHandler[_FakeConfig, list[DataDto]
         self, config: _FakeConfig, dto_list: list[DataDto]
     ) -> Result[list[DataDto], Any]:
         self.validate_input_calls.append((config, dto_list))
-        if any("fail" in item for item in dto_list):
+        if len(dto_list) == 1 and "fail" in dto_list[0]:
             return Result.Error("chunk invalid")
         return Result.Ok(dto_list)
 
@@ -422,7 +428,7 @@ class TestHandleWrapperListDto:
     async def test_chunks_and_delegates_per_chunk(
         self, factory_input, decorated_list_dto_handler, key_set_config, make_action_data
     ):
-        """Key set: input split into chunks; each chunk delegated separately."""
+        """Key set: chunks validated at the boundary; each chunk delegated separately."""
         # Arrange
         _, inner = decorated_list_dto_handler
         input_list: list[DataDto] = [
@@ -430,14 +436,32 @@ class TestHandleWrapperListDto:
             {PROCESS_IF_KEY: False, "v": 2},
             {PROCESS_IF_KEY: True, "v": 3},
         ]
-        action_data = make_action_data(key_set_config, input_list)
+        validated = factory_input.input_validator(key_set_config, input_list)
+        assert validated.is_ok()
+        record = validated.ok
+        # Pin record shape: validated chunks + passthrough_after; no whole_input.
+        assert record.whole_input is None
+        assert record.leading_passthrough == []
+        assert record.chunks == [
+            Chunk([{PROCESS_IF_KEY: True, "v": 1}], [{PROCESS_IF_KEY: False, "v": 2}]),
+            Chunk([{PROCESS_IF_KEY: True, "v": 3}], []),
+        ]
+        # Whole-list + per-chunk validation happened at the validation boundary.
+        assert inner.validate_input_calls == [
+            (_FakeConfig("pre"), input_list),
+            (_FakeConfig("pre"), [{PROCESS_IF_KEY: True, "v": 1}]),
+            (_FakeConfig("pre"), [{PROCESS_IF_KEY: True, "v": 3}]),
+        ]
+        validate_calls_after_validation = len(inner.validate_input_calls)
+        action_data = make_action_data(key_set_config, record)
         # Act
         result = await factory_input.handler(action_data)
-        # Assert — two chunks, each delegated with its sublist.
+        # Assert — each validated chunk delegated; handle makes no validator calls.
         assert inner.handle_calls == [
             (_FakeConfig("pre"), [{PROCESS_IF_KEY: True, "v": 1}]),
             (_FakeConfig("pre"), [{PROCESS_IF_KEY: True, "v": 3}]),
         ]
+        assert len(inner.validate_input_calls) == validate_calls_after_validation
         assert result == CompletedWith.Data(input_list)
 
     async def test_process_if_key_preserved_in_output(
@@ -450,12 +474,20 @@ class TestHandleWrapperListDto:
             {PROCESS_IF_KEY: True, "v": 1},
             {PROCESS_IF_KEY: False, "v": 2},
         ]
-        action_data = make_action_data(key_set_config, input_list)
+        validated = factory_input.input_validator(key_set_config, input_list)
+        assert validated.is_ok()
+        record = validated.ok
+        assert record.whole_input is None
+        assert record.leading_passthrough == []
+        assert record.chunks == [Chunk([{PROCESS_IF_KEY: True, "v": 1}], [{PROCESS_IF_KEY: False, "v": 2}])]
+        validate_calls_after_validation = len(inner.validate_input_calls)
+        action_data = make_action_data(key_set_config, record)
         # Act
         result = await factory_input.handler(action_data)
         # Assert — echo handler keeps the key; merge restores order.
         assert result == CompletedWith.Data(input_list)
         assert all(PROCESS_IF_KEY in item for item in result.data)
+        assert len(inner.validate_input_calls) == validate_calls_after_validation
 
     async def test_nodata_chunk_treated_as_empty_list(
         self, factory_input, decorated_list_dto_handler, key_set_config, make_action_data
@@ -469,7 +501,17 @@ class TestHandleWrapperListDto:
             {PROCESS_IF_KEY: False, "v": 2},
             {PROCESS_IF_KEY: True, "v": 3},
         ]
-        action_data = make_action_data(key_set_config, input_list)
+        validated = factory_input.input_validator(key_set_config, input_list)
+        assert validated.is_ok()
+        record = validated.ok
+        assert record.whole_input is None
+        assert record.leading_passthrough == []
+        assert record.chunks == [
+            Chunk([{PROCESS_IF_KEY: True, "v": 1}], [{PROCESS_IF_KEY: False, "v": 2}]),
+            Chunk([{PROCESS_IF_KEY: True, "v": 3}], []),
+        ]
+        validate_calls_after_validation = len(inner.validate_input_calls)
+        action_data = make_action_data(key_set_config, record)
         # Act
         result = await factory_input.handler(action_data)
         # Assert — chunk 1 empty, chunk 2 processed, passthrough preserved.
@@ -477,6 +519,7 @@ class TestHandleWrapperListDto:
             {PROCESS_IF_KEY: False, "v": 2},
             {"v": 3},
         ])
+        assert len(inner.validate_input_calls) == validate_calls_after_validation
 
     async def test_error_chunk_fails_fast(
         self, factory_input, decorated_list_dto_handler, key_set_config, make_action_data
@@ -490,12 +533,23 @@ class TestHandleWrapperListDto:
             {PROCESS_IF_KEY: False, "v": 2},
             {PROCESS_IF_KEY: True, "v": 3},
         ]
-        action_data = make_action_data(key_set_config, input_list)
+        validated = factory_input.input_validator(key_set_config, input_list)
+        assert validated.is_ok()
+        record = validated.ok
+        assert record.whole_input is None
+        assert record.leading_passthrough == []
+        assert record.chunks == [
+            Chunk([{PROCESS_IF_KEY: True, "v": 1}], [{PROCESS_IF_KEY: False, "v": 2}]),
+            Chunk([{PROCESS_IF_KEY: True, "v": 3}], []),
+        ]
+        validate_calls_after_validation = len(inner.validate_input_calls)
+        action_data = make_action_data(key_set_config, record)
         # Act
         result = await factory_input.handler(action_data)
         # Assert — fail-fast on the first chunk; second chunk never delegated.
         assert result == CompletedWith.Error("boom")
         assert len(inner.handle_calls) == 1
+        assert len(inner.validate_input_calls) == validate_calls_after_validation
 
     async def test_empty_input_returns_nodata(
         self, factory_input, decorated_list_dto_handler, key_set_config, make_action_data
@@ -503,7 +557,13 @@ class TestHandleWrapperListDto:
         """Empty input yields NoData and no delegation."""
         # Arrange
         _, inner = decorated_list_dto_handler
-        action_data = make_action_data(key_set_config, [])
+        validated = factory_input.input_validator(key_set_config, [])
+        assert validated.is_ok()
+        record = validated.ok
+        assert record.whole_input is None
+        assert record.leading_passthrough == []
+        assert record.chunks == []
+        action_data = make_action_data(key_set_config, record)
         # Act
         result = await factory_input.handler(action_data)
         # Assert
@@ -520,11 +580,37 @@ class TestHandleWrapperListDto:
             {"v": 1},
             {PROCESS_IF_KEY: False, "v": 2},
         ]
-        action_data = make_action_data(key_set_config, input_list)
+        validated = factory_input.input_validator(key_set_config, input_list)
+        assert validated.is_ok()
+        record = validated.ok
+        assert record.whole_input is None
+        assert record.leading_passthrough == input_list
+        assert record.chunks == []
+        action_data = make_action_data(key_set_config, record)
         # Act
         result = await factory_input.handler(action_data)
         # Assert — no chunks; leading passthrough returned directly.
         assert result == CompletedWith.Data(input_list)
+        assert inner.handle_calls == []
+
+    async def test_chunk_validation_error_fails_fast(
+        self, key_set_config
+    ):
+        """A per-chunk validator error surfaces at the validation boundary (Result.Error)."""
+        # Arrange — whole list validates Ok; the one-item chunk carries the fail marker.
+        inner = _ConditionalChunkFailListHandler()
+        factory_input = ConditionalDecorator(inner).to_action_handler_factory_input()
+        input_list: list[DataDto] = [
+            {PROCESS_IF_KEY: True, "v": 1},
+            {PROCESS_IF_KEY: False, "v": 2},
+            {PROCESS_IF_KEY: True, "v": 3, "fail": True},
+        ]
+        # Act — validation boundary, not handle.
+        result = factory_input.input_validator(key_set_config, input_list)
+        # Assert — per-chunk error at the validation boundary; fail-fast, nothing delegated.
+        assert result.is_error()
+        assert result.error == "chunk invalid"
+        assert len(inner.validate_input_calls) == 3  # whole list + chunk 1 + chunk 2
         assert inner.handle_calls == []
 
 
@@ -543,33 +629,82 @@ class TestHandleWrapperNonDtoInput:
         inner = _RecordingScalarHandler()
         return ConditionalDecorator(inner).to_action_handler_factory_input(), inner
 
-    async def test_record_d_whole_input_delegation(
+    async def test_record_d_chunks_per_chunk(
         self, record_factory_input, key_set_config, make_action_data
     ):
-        """D = list[Record]: isinstance guard degrades to whole-input delegation."""
-        # Arrange — data.input carries the validated D (records), as the pipeline provides.
+        """D = list[Record]: chunks validated into records at the boundary and delegated."""
+        # Arrange
         factory_input, inner = record_factory_input
-        validated_input: list[_Record] = [_Record("a"), _Record("b"), _Record("c")]
-        action_data = make_action_data(key_set_config, validated_input)
+        input_list: list[DataDto] = [
+            {"value": "a", PROCESS_IF_KEY: True},
+            {"value": "b", PROCESS_IF_KEY: False},
+            {"value": "c", PROCESS_IF_KEY: True},
+        ]
+        validated = factory_input.input_validator(key_set_config, input_list)
+        assert validated.is_ok()
+        record = validated.ok
+        # Pin record shape: validated records bound to passthrough_after.
+        assert record.whole_input is None
+        assert record.leading_passthrough == []
+        assert record.chunks == [
+            Chunk([_Record("a")], [{"value": "b", PROCESS_IF_KEY: False}]),
+            Chunk([_Record("c")], []),
+        ]
+        # Whole-list + per-chunk validation happened at the validation boundary.
+        assert inner.validate_input_calls == [
+            (_FakeConfig("pre"), input_list),
+            (_FakeConfig("pre"), [{"value": "a", PROCESS_IF_KEY: True}]),
+            (_FakeConfig("pre"), [{"value": "c", PROCESS_IF_KEY: True}]),
+        ]
+        validate_calls_after_validation = len(inner.validate_input_calls)
+        action_data = make_action_data(key_set_config, record)
         # Act
         result = await factory_input.handler(action_data)
-        # Assert — inner receives the full validated list, not chunks.
-        assert inner.handle_calls == [(_FakeConfig("pre"), validated_input)]
-        assert result == CompletedWith.Data(["pre:a", "pre:b", "pre:c"])
+        # Assert — records delegated; handle makes no validator calls; the merged
+        # output mixes processed strings with the passthrough dto.
+        assert inner.handle_calls == [
+            (_FakeConfig("pre"), [_Record("a")]),
+            (_FakeConfig("pre"), [_Record("c")]),
+        ]
+        assert len(inner.validate_input_calls) == validate_calls_after_validation
+        assert result == CompletedWith.Data([
+            "pre:a",
+            {"value": "b", PROCESS_IF_KEY: False},
+            "pre:c",
+        ])
 
-    async def test_scalar_d_whole_input_delegation(
+    async def test_scalar_d_chunks_per_chunk(
         self, scalar_factory_input, key_set_config, make_action_data
     ):
-        """Scalar D: isinstance guard degrades to whole-input delegation."""
-        # Arrange — data.input carries the validated scalar D, as the pipeline provides.
+        """Scalar D: chunks validated into scalars at the boundary and delegated."""
+        # Arrange
         factory_input, inner = scalar_factory_input
-        validated_input = "a|b"
-        action_data = make_action_data(key_set_config, validated_input)
+        input_list: list[DataDto] = [
+            {"value": "a", PROCESS_IF_KEY: True},
+            {"value": "b", PROCESS_IF_KEY: False},
+        ]
+        validated = factory_input.input_validator(key_set_config, input_list)
+        assert validated.is_ok()
+        record = validated.ok
+        assert record.whole_input is None
+        assert record.leading_passthrough == []
+        assert record.chunks == [Chunk("a", [{"value": "b", PROCESS_IF_KEY: False}])]
+        assert inner.validate_input_calls == [
+            (_FakeConfig("pre"), input_list),
+            (_FakeConfig("pre"), [{"value": "a", PROCESS_IF_KEY: True}]),
+        ]
+        validate_calls_after_validation = len(inner.validate_input_calls)
+        action_data = make_action_data(key_set_config, record)
         # Act
         result = await factory_input.handler(action_data)
-        # Assert — inner receives the full scalar value, not chunks.
-        assert inner.handle_calls == [(_FakeConfig("pre"), validated_input)]
-        assert result == CompletedWith.Data("A|B")
+        # Assert — only the processed chunk is validated and delegated;
+        # the merged output mixes the processed scalar with the passthrough dto.
+        assert inner.handle_calls == [(_FakeConfig("pre"), "a")]
+        assert len(inner.validate_input_calls) == validate_calls_after_validation
+        assert result == CompletedWith.Data([
+            "A",
+            {"value": "b", PROCESS_IF_KEY: False},
+        ])
 
 
 # ======================================================================
@@ -585,34 +720,44 @@ class TestHandleWrapperKeyNone:
     async def test_whole_input_delegation(
         self, list_dto_factory_input, decorated_list_dto_handler, key_none_config, make_action_data
     ):
-        """Key None: the whole input is delegated without chunking."""
+        """Key None: the validated whole input is delegated without chunking."""
         # Arrange
         _, inner = decorated_list_dto_handler
         input_list: list[DataDto] = [
             {PROCESS_IF_KEY: True, "v": 1},
             {PROCESS_IF_KEY: False, "v": 2},
         ]
-        action_data = make_action_data(key_none_config, input_list)
+        validated = list_dto_factory_input.input_validator(key_none_config, input_list)
+        assert validated.is_ok()
+        record = validated.ok
+        # Pin record shape: whole_input set; chunked fields empty.
+        assert record.whole_input == input_list
+        assert record.leading_passthrough == []
+        assert record.chunks == []
+        assert inner.validate_input_calls == [(_FakeConfig("pre"), input_list)]
+        validate_calls_after_validation = len(inner.validate_input_calls)
+        action_data = make_action_data(key_none_config, record)
         # Act
         result = await list_dto_factory_input.handler(action_data)
         # Assert
         assert inner.handle_calls == [(_FakeConfig("pre"), input_list)]
+        assert len(inner.validate_input_calls) == validate_calls_after_validation
         assert result == CompletedWith.Data(input_list)
 
-    async def test_failing_validator_still_delegates_whole_input(
-        self, key_none_config, make_action_data
+    async def test_failing_validator_returns_error_on_whole_input_path(
+        self, key_none_config
     ):
-        """Key None: handle does not re-validate; the failing validator is ignored."""
+        """Key None: a validator error surfaces at the validation boundary."""
         # Arrange
         inner = _FailingListHandler()
         factory_input = ConditionalDecorator(inner).to_action_handler_factory_input()
         input_list: list[DataDto] = [{"v": 1}]
-        action_data = make_action_data(key_none_config, input_list)
-        # Act
-        result = await factory_input.handler(action_data)
-        # Assert — whole input delegated despite the validator error.
-        assert inner.handle_calls == [(_FakeConfig("pre"), input_list)]
-        assert result == CompletedWith.Data(input_list)
+        # Act — validation boundary, not handle.
+        result = factory_input.input_validator(key_none_config, input_list)
+        # Assert — the inner validator's error surfaces at the boundary; nothing delegated.
+        assert result.is_error()
+        assert result.error == "invalid input"
+        assert inner.handle_calls == []
 
 
 # ======================================================================
@@ -623,31 +768,48 @@ class TestFactoryWiring:
     def test_input_validator_delegates_to_inner_validator(
         self, decorated_list_dto_handler, key_set_config
     ):
-        """validate_input_wrapper forwards inner_config and the dto list."""
+        """validate_input_wrapper validates the whole list and each chunk, returning the record."""
         # Arrange
         decorated, inner = decorated_list_dto_handler
         factory_input = decorated.to_action_handler_factory_input()
-        dto_list: list[DataDto] = [{"a": 1}]
+        dto_list: list[DataDto] = [
+            {PROCESS_IF_KEY: True, "a": 1},
+            {"a": 2},
+        ]
         # Act
         result = factory_input.input_validator(key_set_config, dto_list)
-        # Assert
+        # Assert — record binds the validated chunks; whole-list + per-chunk validation ran.
         assert result.is_ok()
-        assert result.ok == dto_list
-        assert inner.validate_input_calls == [(_FakeConfig("pre"), dto_list)]
+        record = result.ok
+        assert isinstance(record, ConditionalDecoratorInput)
+        assert record.whole_input is None
+        assert record.leading_passthrough == []
+        assert record.chunks == [Chunk([{PROCESS_IF_KEY: True, "a": 1}], [{"a": 2}])]
+        assert inner.validate_input_calls == [
+            (_FakeConfig("pre"), dto_list),
+            (_FakeConfig("pre"), [{PROCESS_IF_KEY: True, "a": 1}]),
+        ]
 
-    def test_record_d_input_validator_returns_validated_records(
+    def test_record_d_input_validator_returns_record(
         self, key_set_config
     ):
-        """validate_input_wrapper returns the inner validator's Result as-is."""
+        """validate_input_wrapper converts each chunk to the inner D (record)."""
         # Arrange
         inner = _RecordingRecordHandler()
         factory_input = ConditionalDecorator(inner).to_action_handler_factory_input()
-        dto_list: list[DataDto] = [{"value": "a"}]
+        dto_list: list[DataDto] = [{"value": "a", PROCESS_IF_KEY: True}]
         # Act
         result = factory_input.input_validator(key_set_config, dto_list)
-        # Assert — current behavior: the inner Result passes through unchanged.
+        # Assert — the decorator's input type is ConditionalDecoratorInput[D], independent of D.
         assert result.is_ok()
-        assert result.ok == [_Record("a")]
+        record = result.ok
+        assert record.whole_input is None
+        assert record.leading_passthrough == []
+        assert record.chunks == [Chunk([_Record("a")], [])]
+        assert inner.validate_input_calls == [
+            (_FakeConfig("pre"), dto_list),
+            (_FakeConfig("pre"), dto_list),
+        ]
 
     def test_handler_name_reflects_inner_handler(self, decorated_list_dto_handler):
         """handle_wrapper.__name__ encodes the inner handler name."""
@@ -662,7 +824,7 @@ class TestFactoryWiring:
     async def test_double_decoration_composes(
         self, make_action_data
     ):
-        """Double decoration: outer key None delegates to the inner decorator."""
+        """Double decoration: outer key None delegates the inner record to the inner decorator."""
         # Arrange — the outer config's inner_config is the inner decorator's config.
         inner_config = ConditionalDecoratorConfig(_FakeConfig("pre"), NonEmptyStr(PROCESS_IF_KEY))
         outer_config = ConditionalDecoratorConfig(inner_config, None)
@@ -674,15 +836,29 @@ class TestFactoryWiring:
             {PROCESS_IF_KEY: False, "v": 2},
             {PROCESS_IF_KEY: True, "v": 3},
         ]
-        action_data = make_action_data(outer_config, input_list)
-        # Act — outer key None delegates the whole input to the inner decorator,
-        # which chunks it with the same key.
+        validated = factory_input.input_validator(outer_config, input_list)
+        assert validated.is_ok()
+        outer_record = validated.ok
+        # Pin record composition: the outer whole_input is the inner decorator's record.
+        assert outer_record.whole_input is not None
+        inner_record = outer_record.whole_input
+        assert inner_record.whole_input is None
+        assert inner_record.leading_passthrough == []
+        assert inner_record.chunks == [
+            Chunk([{PROCESS_IF_KEY: True, "v": 1}], [{PROCESS_IF_KEY: False, "v": 2}]),
+            Chunk([{PROCESS_IF_KEY: True, "v": 3}], []),
+        ]
+        validate_calls_after_validation = len(inner.validate_input_calls)
+        action_data = make_action_data(outer_config, outer_record)
+        # Act — outer key None delegates the inner record to the inner decorator,
+        # which consumes the validated chunks with the same key.
         result = await factory_input.handler(action_data)
         # Assert
         assert inner.handle_calls == [
             (_FakeConfig("pre"), [{PROCESS_IF_KEY: True, "v": 1}]),
             (_FakeConfig("pre"), [{PROCESS_IF_KEY: True, "v": 3}]),
         ]
+        assert len(inner.validate_input_calls) == validate_calls_after_validation
         assert result == CompletedWith.Data(input_list)
 
     def test_double_decoration_name(self):
