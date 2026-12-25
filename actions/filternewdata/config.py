@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from enum import StrEnum
-import functools
 from typing import Any
 
 from expression import Result
@@ -57,7 +56,7 @@ class FilterNewDataConfig:
             def create_projection_resolver_wrapper(projection: NonEmptyStr | None):
                 # ProjectionError is mapped to ValueInvalid for consistency
                 return create_projection_resolver(projection)\
-                    .map_error(functools.partial(ValueInvalid, "projection"))
+                    .map_error(lambda _: ValueInvalid("projection", projection))
             # Optional field: default to identity resolver if not provided
             if "projection" not in data:
                 return create_projection_resolver_wrapper(None)

@@ -1,19 +1,18 @@
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
-import functools
 from typing import Any
 
 
 from expression import Result
 from shared.action import ActionName
 from shared.completedresult import CompletedResult, CompletedWith
-from shared.customtypes import Error
+from shared.customtypes import Error, ValueProcessingError, format_value_processing_errors
 from shared.infrastructure.storage.repository import StorageError
 from shared.pipeline.actionhandler import DataDto
 from shared.utils.asyncresult import async_result, coroutine_result
 from shared.utils.exceptiondecorators import async_ex_to_error_result
 from shared.utils.result import traverse_accumulating_with_index
-from shared.validation import ValueInvalid, format_value_errors, with_prefix
+from shared.validation import format_value_errors
 
 from customactionhandler import CustomActionHandler
 
@@ -56,11 +55,12 @@ class FilterNewDataHandler(CustomActionHandler[FilterNewDataConfig, FilterNewDat
         def dto_to_projected_dto(idx: int, dto: DataDto):
             return config.resolver.apply(dto)\
                 .map(lambda projection: ProjectedDataDto(dto, projection))\
-                .map_error(lambda err: (ValueInvalid("projection", err),))\
-                .map_error(functools.partial(with_prefix, f"input_data[{idx}]"))
+                .map_error(lambda err: ValueProcessingError("projection", err))\
+                .map_error(lambda err: err.with_prefix(f"input_data[{idx}]"))\
 
         projected_input_res = traverse_accumulating_with_index(dto_list, dto_to_projected_dto)
-        return projected_input_res.map_error(format_value_errors)
+        return projected_input_res\
+            .map_error(format_value_processing_errors)
     
     async def handle(self, config: FilterNewDataConfig, input: FilterNewDataInput) -> CompletedResult:
         @coroutine_result[Error]()

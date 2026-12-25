@@ -294,4 +294,5 @@ class TestFilterNewDataConfigFromDictMultipleErrors:
         errors = result.error
         assert errors[0].name == "set_name"
         assert errors[1].name == "compare_to"
+        assert isinstance(errors[2], ValueInvalid)
         assert errors[2].name == "projection"

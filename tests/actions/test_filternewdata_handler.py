@@ -39,7 +39,7 @@ class TestFilterNewDataHandlerValidateConfig:
         assert config.compare_to == CompareTo.ALL
 
     def test_invalid_config_returns_formatted_error(self, handler: FilterNewDataHandler):
-        """Invalid config returns formatted error via format_value_errors."""
+        """Invalid config returns a formatted error string."""
         raw_config = {"set_name": ""}
         result = handler.validate_config(raw_config)
         
@@ -123,6 +123,20 @@ class TestFilterNewDataHandlerValidateInput:
         error = result.error
         assert "input_data[0].projection" in error
 
+    def test_invalid_input_projection_error_characterization(self, handler: FilterNewDataHandler, projection_config: FilterNewDataConfig):
+        """Contract pin: projection failure formats via format_value_processing_errors —
+        localized path, cause message, no nested repr."""
+        dto_list: list[DataDto] = [
+            {"id": "1"},  # Missing 'user' field
+        ]
+        result = handler.validate_input(projection_config, dto_list)
+
+        assert result.is_error()
+        assert result.error == (
+            "'input_data[0].projection' processing failed: "
+            "projection returned None (field may be missing or value is null)"
+        )
+
     def test_multiple_projection_errors_accumulated(self, handler: FilterNewDataHandler, projection_config: FilterNewDataConfig):
         """Multiple projection errors are accumulated with their indices."""
         dto_list: list[DataDto] = [
@@ -135,6 +149,22 @@ class TestFilterNewDataHandlerValidateInput:
         error = result.error
         assert "input_data[0].projection" in error
         assert "input_data[1].projection" in error
+
+    def test_multiple_projection_errors_characterization(self, handler: FilterNewDataHandler, projection_config: FilterNewDataConfig):
+        """Contract pin: both indices appear, order-preserving, via format_value_processing_errors."""
+        dto_list: list[DataDto] = [
+            {"id": "1"},  # Missing 'user' field
+            {"id": "2"},  # Missing 'user' field
+        ]
+        result = handler.validate_input(projection_config, dto_list)
+
+        assert result.is_error()
+        assert result.error == (
+            "'input_data[0].projection' processing failed: "
+            "projection returned None (field may be missing or value is null), "
+            "'input_data[1].projection' processing failed: "
+            "projection returned None (field may be missing or value is null)"
+        )
 
     def test_empty_input_returns_ok(self, handler: FilterNewDataHandler, identity_config: FilterNewDataConfig):
         """Empty input list returns Ok with empty list."""
