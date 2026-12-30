@@ -22,6 +22,7 @@ from conditionaldecorator import ConditionalDecorator
 from config import action_handler, app, get_viber_channel, previous_data_storage, run_action, viber_api_config
 from customactionhandler import RegistrableCustomActionHandler
 from customactionregistrationhandler import create_custom_action_registration_handler
+from infrastructure.aiohttpproxy import create_aiohttp_proxy
 
 def _create_registration_handler():
     registration_handler = create_custom_action_registration_handler(run_action, action_handler)
@@ -29,7 +30,7 @@ def _create_registration_handler():
         return registration_handler(custom_action, decorators)
     return register_custom_action
 register_custom_action = _create_registration_handler()
-register_custom_action(RequestUrlHandler())
+register_custom_action(RequestUrlHandler(creator=create_aiohttp_proxy))
 register_custom_action(FilterSuccessResponseHandler())
 register_custom_action(FilterHtmlResponseHandler())
 register_custom_action(GetContentFromHtmlHandler())
