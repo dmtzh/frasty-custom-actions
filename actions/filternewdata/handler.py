@@ -18,6 +18,7 @@ from customactionhandler import CustomActionHandler
 
 from .config import CompareTo, FilterNewDataConfig
 from .previousdatastore import PreviousDataStore
+from .projection import CompiledProjectionResolver, IdentityProjectionResolver
 
 @dataclass(frozen=True)
 class ProjectedDataDto:
@@ -53,10 +54,14 @@ class FilterNewDataHandler(CustomActionHandler[FilterNewDataConfig, FilterNewDat
     def validate_input(self, config: FilterNewDataConfig, dto_list: list[DataDto]) -> Result[FilterNewDataInput, Any]:
         # convert input to projected input
         def dto_to_projected_dto(idx: int, dto: DataDto):
-            return config.resolver.apply(dto)\
-                .map(lambda projection: ProjectedDataDto(dto, projection))\
-                .map_error(lambda err: ValueProcessingError("projection", err))\
-                .map_error(lambda err: err.with_prefix(f"input_data[{idx}]"))\
+            match config.resolver:
+                case IdentityProjectionResolver():
+                    # Identity apply never fails — no error channel.
+                    return Result.Ok(ProjectedDataDto(dto, config.resolver.apply(dto)))
+                case CompiledProjectionResolver():
+                    return config.resolver.apply(dto)\
+                        .map(lambda projection: ProjectedDataDto(dto, projection))\
+                        .map_error(lambda err: ValueProcessingError(name=f"input_data[{idx}]", value=dto, operation=f"apply projection {err.expression}", cause=err))
 
         projected_input_res = traverse_accumulating_with_index(dto_list, dto_to_projected_dto)
         return projected_input_res\

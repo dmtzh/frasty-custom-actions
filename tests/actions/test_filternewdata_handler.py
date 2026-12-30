@@ -121,7 +121,7 @@ class TestFilterNewDataHandlerValidateInput:
         
         assert result.is_error()
         error = result.error
-        assert "input_data[0].projection" in error
+        assert "input_data[0]" in error
 
     def test_invalid_input_projection_error_characterization(self, handler: FilterNewDataHandler, projection_config: FilterNewDataConfig):
         """Contract pin: projection failure formats via format_value_processing_errors —
@@ -133,8 +133,9 @@ class TestFilterNewDataHandlerValidateInput:
 
         assert result.is_error()
         assert result.error == (
-            "'input_data[0].projection' processing failed: "
-            "projection returned None (field may be missing or value is null)"
+            "'input_data[0]' processing failed: "
+            "projection returned None (field may be missing or value is null) "
+            "(value: {'id': '1'}, operation: apply projection user.id)"
         )
 
     def test_multiple_projection_errors_accumulated(self, handler: FilterNewDataHandler, projection_config: FilterNewDataConfig):
@@ -147,8 +148,8 @@ class TestFilterNewDataHandlerValidateInput:
         
         assert result.is_error()
         error = result.error
-        assert "input_data[0].projection" in error
-        assert "input_data[1].projection" in error
+        assert "input_data[0]" in error
+        assert "input_data[1]" in error
 
     def test_multiple_projection_errors_characterization(self, handler: FilterNewDataHandler, projection_config: FilterNewDataConfig):
         """Contract pin: both indices appear, order-preserving, via format_value_processing_errors."""
@@ -160,10 +161,12 @@ class TestFilterNewDataHandlerValidateInput:
 
         assert result.is_error()
         assert result.error == (
-            "'input_data[0].projection' processing failed: "
-            "projection returned None (field may be missing or value is null), "
-            "'input_data[1].projection' processing failed: "
-            "projection returned None (field may be missing or value is null)"
+            "'input_data[0]' processing failed: "
+            "projection returned None (field may be missing or value is null) "
+            "(value: {'id': '1'}, operation: apply projection user.id), "
+            "'input_data[1]' processing failed: "
+            "projection returned None (field may be missing or value is null) "
+            "(value: {'id': '2'}, operation: apply projection user.id)"
         )
 
     def test_empty_input_returns_ok(self, handler: FilterNewDataHandler, identity_config: FilterNewDataConfig):
@@ -184,7 +187,7 @@ class TestFilterNewDataHandlerValidateInput:
         
         assert result.is_error()
         error = result.error
-        assert "input_data[1].projection" in error
+        assert "input_data[1]" in error
 
 
 class TestFilterNewDataStrategyDispatch:

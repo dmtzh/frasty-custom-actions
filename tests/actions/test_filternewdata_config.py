@@ -1,7 +1,7 @@
 import pytest
 
 from actions.filternewdata.config import FilterNewDataConfig, CompareTo
-from actions.filternewdata.projection import ProjectionResolver
+from actions.filternewdata.projection import CompiledProjectionResolver, IdentityProjectionResolver
 from shared.validation import ValueMissing, ValueInvalid
 
 
@@ -33,7 +33,7 @@ class TestFilterNewDataConfigFromDictValid:
         config = result.ok
         assert config.set_name == "my_set"
         assert config.compare_to == CompareTo.ALL
-        assert isinstance(config.resolver, ProjectionResolver)
+        assert isinstance(config.resolver, CompiledProjectionResolver)
 
     def test_without_compare_to_defaults_to_all(self):
         """A2: compare_to is optional, defaults to ALL."""
@@ -52,7 +52,7 @@ class TestFilterNewDataConfigFromDictValid:
         assert result.is_ok()
         config = result.ok
         assert config.compare_to == CompareTo.LAST
-        assert isinstance(config.resolver, ProjectionResolver)
+        assert isinstance(config.resolver, IdentityProjectionResolver)
 
     def test_only_set_name(self):
         """A4: Only required field provided, all defaults applied."""
@@ -63,7 +63,7 @@ class TestFilterNewDataConfigFromDictValid:
         config = result.ok
         assert config.set_name == "my_set"
         assert config.compare_to == CompareTo.ALL
-        assert isinstance(config.resolver, ProjectionResolver)
+        assert isinstance(config.resolver, IdentityProjectionResolver)
 
     @pytest.mark.parametrize("compare_to_value,expected", [
         ("ALL", CompareTo.ALL),
