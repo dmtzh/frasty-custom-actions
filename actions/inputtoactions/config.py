@@ -4,12 +4,9 @@ from typing import Any
 from expression import Result
 
 from shared.pipeline.actionhandler import DataDto
-from shared.utils.parse import parse_dict_field
+from shared.utils.parse import parse_dict_field, parse_val
 from shared.utils.result import traverse_accumulating_with_index
-from shared.validation import (
-    ValueError as ValueErr,
-    ValueInvalid
-)
+from shared.validation import ValueError as ValueErr
 
 @dataclass(frozen=True)
 class InputToActionsConfig:
@@ -25,15 +22,13 @@ class InputToActionsConfig:
         def _validate_action_item(
             idx: int, item: Any,
         ) -> Result[DataDto, ValueErr]:
-            if isinstance(item, dict) and item:
-                return Result.Ok(item)
-            return Result.Error(ValueInvalid(f"actions[{idx}]", item))
+            return parse_val(item, f"actions[{idx}]", lambda v: v if isinstance(v, dict) and v else None)
         
         # 1. Extract 'actions' field as list
         actions_list_res = parse_dict_field(
             data,
             "actions",
-            lambda v: v if isinstance(v, list) else None
+            lambda v: v if isinstance(v, list) and v else None
         ).map_error(lambda err: tuple([err]))
 
         # 2. Validate each element with index-aware error accumulation

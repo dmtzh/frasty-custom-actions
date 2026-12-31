@@ -53,12 +53,16 @@ class TestInputToActionsConfigFromDict:
         assert config.actions[1]["action"] == "savedata"
 
     def test_valid_empty_list(self):
-        """Empty actions list passes parsing — handler validates emptiness."""
+        """Empty actions list is invalid — parse_dict_field requires a non-empty list."""
         raw = {"actions": []}
         res = InputToActionsConfig.from_dict(raw)
 
-        config = self._get_ok(res)
-        assert config.actions == []
+        err = self._get_error(res)
+        assert isinstance(err, tuple)
+        assert any(
+            isinstance(e, ValueInvalid) and e.name == "actions" and e.value == []
+            for e in err
+        )
 
     # --- Missing field errors ---
 
