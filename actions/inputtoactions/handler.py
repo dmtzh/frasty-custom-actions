@@ -1,15 +1,16 @@
 from collections.abc import Callable
+import functools
 import re
 from typing import Any
 
 from expression import Result
-import jmespath
 
 from shared.action import ActionName
 from shared.completedresult import CompletedWith, CompletedResult
 from shared.customtypes import DefinitionIdValue, Error, ValueProcessingError, format_value_processing_errors
 from shared.definition import DefinitionAdapter, StepsMissing
 from shared.pipeline.actionhandler import DataDto
+from shared.utils.exceptiondecorators import ex_to_error_result
 from shared.utils.parse import parse_val
 from shared.utils.result import traverse_accumulating_with_index
 from shared.validation import (
@@ -23,19 +24,6 @@ from customactionhandler import CustomActionHandler
 from .config import InputToActionsConfig
 
 type InputToActionsInput = list[DataDto]
-
-class JmesPathInputResolver:
-    def __init__(self, input: DataDto) -> None:
-        self._input = input
-
-    def __call__(self, path: str) -> Any:
-        # Special case: "@" resolves to the entire input data context
-        if path == "@":
-            return self._input
-        
-        # Construct a safe JMESPath expression by quoting each part of the path
-        expression = ".".join(f'"{path_item.strip()}"' for path_item in path.split("."))
-        return jmespath.search(expression, self._input)
 
 def _resolve_input_to_actions(
     actions: list[DataDto],
@@ -74,9 +62,8 @@ def _resolve_input_to_actions(
 
     return _walk(actions)
 
-def _input_item_to_actions(config: InputToActionsConfig, input: DataDto) -> list[DataDto]:
+def _input_item_to_actions(config: InputToActionsConfig, resolver: Callable[[str], Any]) -> list[DataDto]:
     """Apply exclude_when filtering and template resolution to one input item's action templates."""
-    resolver = JmesPathInputResolver(input)
     filtered_actions = []
 
     for action_template in config.actions:
@@ -85,12 +72,7 @@ def _input_item_to_actions(config: InputToActionsConfig, input: DataDto) -> list
 
         if exclude_expr is not None and isinstance(exclude_expr, str):
             # 2. Evaluate the JMESPath expression against the input data
-            try:
-                should_exclude = jmespath.search(exclude_expr, input)
-            except Exception:
-                # In case of JMESPath parsing error, fail-safe: do not exclude
-                should_exclude = False
-
+            should_exclude = ex_to_error_result(lambda _: False)(resolver)(exclude_expr).merge()
             # Interpret result: None, False, 0, "" are considered falsy (do not exclude)
             if should_exclude:
                 continue # Skip this action
@@ -106,9 +88,10 @@ def _input_item_to_actions(config: InputToActionsConfig, input: DataDto) -> list
 
     return filtered_actions
 
-def _input_item_to_definition_with_id(config: InputToActionsConfig, input: DataDto) -> Result[dict[str, Any], StepsMissing | list[ValueErr]]:
+@ex_to_error_result(Error.from_exception)
+def _input_item_to_definition_with_id(config: InputToActionsConfig, resolver: Callable[[str], Any]) -> Result[dict[str, Any], StepsMissing | list[ValueErr]]:
     """Resolve one input item into a {definition_id, definition} pair; raw adapter error (StepsMissing | list[ValueErr]) on failure."""
-    raw_definition = _input_item_to_actions(config, input)
+    raw_definition = _input_item_to_actions(config, resolver)
     definition_res = DefinitionAdapter.from_list(raw_definition)
     return definition_res.map(lambda _: {
         "definition_id": DefinitionIdValue.new_id().to_value_with_checksum(),
@@ -116,6 +99,9 @@ def _input_item_to_definition_with_id(config: InputToActionsConfig, input: DataD
     })
 
 class InputToActionsHandler(CustomActionHandler[InputToActionsConfig, InputToActionsInput]):
+    def __init__(self, jmespath_input_resolver: Callable[[DataDto, str], Any]):
+        self._jmespath_input_resolver = jmespath_input_resolver
+
     @property
     def action_name(self) -> ActionName:
         return ActionName("inputtoactions")
@@ -154,7 +140,7 @@ class InputToActionsHandler(CustomActionHandler[InputToActionsConfig, InputToAct
 
         output_res = traverse_accumulating_with_index(
             input,
-            lambda idx, item: _input_item_to_definition_with_id(config, item)
+            lambda idx, item: _input_item_to_definition_with_id(config, functools.partial(self._jmespath_input_resolver, item))
                 .map_error(lambda err: ValueProcessingError(
                     name=f"input_data[{idx}]",
                     value=item,

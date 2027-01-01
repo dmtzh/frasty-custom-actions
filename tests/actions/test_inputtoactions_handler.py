@@ -1,8 +1,9 @@
 import pytest
 from expression import Result
 
-from actions.inputtoactions.handler import InputToActionsHandler, JmesPathInputResolver
+from actions.inputtoactions.handler import InputToActionsHandler
 from actions.inputtoactions.config import InputToActionsConfig
+from infrastructure.jmespathproxy import jmespath_input_resolver
 from shared.completedresult import CompletedResult, CompletedWith
 from shared.customtypes import DefinitionIdValue
 
@@ -12,7 +13,7 @@ class TestInputToActionsHandlerValidateInput:
 
     @pytest.fixture
     def handler(self):
-        return InputToActionsHandler()
+        return InputToActionsHandler(jmespath_input_resolver)
 
     @pytest.fixture
     def config(self):
@@ -278,7 +279,7 @@ class TestInputToActionsHandlerValidateConfig:
 
     @pytest.fixture
     def handler(self):
-        return InputToActionsHandler()
+        return InputToActionsHandler(jmespath_input_resolver)
 
     def test_valid_config_delegates_to_from_dict(self, handler):
         """A valid raw config is parsed into InputToActionsConfig unchanged."""
@@ -314,53 +315,12 @@ class TestInputToActionsHandlerValidateConfig:
                 pytest.fail(f"Expected Error, got Ok: {res}")
 
 
-class TestJmesPathInputResolver:
-    """Unit tests for JmesPathInputResolver path resolution, including its quirks."""
-
-    def test_at_resolves_whole_input(self):
-        """'@' returns the entire DataDto as-is (identity)."""
-        data = {"a": 1}
-        resolver = JmesPathInputResolver(data)
-
-        assert resolver("@") is data
-
-    def test_simple_path(self):
-        """A dotted path navigates nested keys."""
-        resolver = JmesPathInputResolver({"a": {"b": [1, 2]}})
-
-        assert resolver("a.b") == [1, 2]
-
-    def test_path_parts_are_quoted_separately(self):
-        """Each part is quoted independently, so 'a.b' navigates a->b, not the literal key 'a.b'."""
-        resolver = JmesPathInputResolver({"a.b": 1, "a": {"b": 2}})
-
-        assert resolver("a.b") == 2
-
-    def test_missing_key_returns_none(self):
-        """A path with no matching key resolves to None."""
-        resolver = JmesPathInputResolver({"a": 1})
-
-        assert resolver("b") is None
-
-    def test_at_dot_uses_literal_at_key(self):
-        """Quirk: '@.foo' becomes the literal key '@' -> 'foo', not root navigation."""
-        resolver = JmesPathInputResolver({"@": {"foo": 1}, "foo": 99})
-
-        assert resolver("@.foo") == 1
-
-    def test_whitespace_in_path_parts_is_stripped(self):
-        """Path parts are stripped before quoting, so 'a . b' resolves like 'a.b'."""
-        resolver = JmesPathInputResolver({"a": {"b": 1}})
-
-        assert resolver("a . b") == 1
-
-
 class TestResolveInputToActions:
     """Characterization of {{param}} template resolution as exercised through handle."""
 
     @pytest.fixture
     def handler(self):
-        return InputToActionsHandler()
+        return InputToActionsHandler(jmespath_input_resolver)
 
     async def test_fullmatch_returns_dict_value_as_is(self, handler):
         """A template that fully matches a param returns the resolved value with original type."""
@@ -447,7 +407,7 @@ class TestExcludeWhen:
 
     @pytest.fixture
     def handler(self):
-        return InputToActionsHandler()
+        return InputToActionsHandler(jmespath_input_resolver)
 
     async def test_truthy_result_excludes_action(self, handler):
         """A truthy jmespath result excludes the action from the output."""
@@ -511,7 +471,7 @@ class TestHandle:
 
     @pytest.fixture
     def handler(self):
-        return InputToActionsHandler()
+        return InputToActionsHandler(jmespath_input_resolver)
 
     async def test_single_item_returns_data_with_definition_id_and_definition(self, handler):
         """A successful item yields Data with a checksum-shaped definition_id and the resolved definition."""

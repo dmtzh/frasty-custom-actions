@@ -23,6 +23,7 @@ from config import action_handler, app, get_viber_channel, previous_data_storage
 from customactionhandler import RegistrableCustomActionHandler
 from customactionregistrationhandler import create_custom_action_registration_handler
 from infrastructure.aiohttpproxy import create_aiohttp_proxy
+from infrastructure.jmespathproxy import jmespath_input_resolver
 
 def _create_registration_handler():
     registration_handler = create_custom_action_registration_handler(run_action, action_handler)
@@ -43,7 +44,7 @@ register_custom_action(GetFromJsonHandler())
 register_custom_action(ApplyRegexHandler())
 register_custom_action(NormalizeTextHandler())
 register_custom_action(WaitBeforeProcessHandler())
-register_custom_action(InputToActionsHandler(), decorators = [])
+register_custom_action(InputToActionsHandler(jmespath_input_resolver), decorators = [])
 register_custom_action(RenderTemplateHandler())
 
 # asyncio.run(app.run())
